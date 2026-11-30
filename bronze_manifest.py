@@ -1,4 +1,5 @@
 """Inventory the local snapshot only; source JSON files are opened read-only."""
+import argparse
 import hashlib
 import json
 import os
@@ -6,6 +7,24 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+
+def json_paths(folder):
+    return [p for parent in (folder, folder / "raw") for p in parent.glob("*.json")
+            if p.name != "manifest.json"]
+
+
+def input_folder(api):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--folder", type=Path, help="검사할 데이터셋 폴더")
+    supplied = parser.parse_args().folder
+    relative = api.OUTPUT.relative_to(api.ROOT / "bronze")
+    candidates = [supplied.expanduser()] if supplied else [api.OUTPUT, api.ROOT / relative]
+    found = [p for p in candidates if json_paths(p) or (p / "public_all.jsonl").is_file()]
+    if len(found) != 1:
+        parser.exit(1, "원본 폴더를 하나로 결정할 수 없습니다. --folder로 지정하세요. 확인한 경로: "
+                    + ", ".join(map(str, candidates)) + "\n")
+    return found[0]
 
 
 def inventory(folder, inspect, paths=None):
@@ -46,7 +65,7 @@ def publish(folder, source, entries, issues, **coverage):
     return 0 if complete else 1
 
 
-def weather(api):
+def weather(api, folder):
     current = api.START
     expected = set()
     while current <= api.END:
@@ -54,20 +73,26 @@ def weather(api):
         current += timedelta(hours=1)
 
     def inspect(path, raw):
-        if path.stem not in expected:
+        tm = path.stem.removeprefix("aws_all_")
+        if tm not in expected:
             raise ValueError("대상 기간 또는 파일명 불일치")
-        return {"time_kst": path.stem, "rows": api.stations(raw, path.stem)}
+        return {"time_kst": tm, "rows": api.stations(raw, tm)}
 
-    entries = inventory(api.OUTPUT, inspect)
-    present = {Path(e["file"]).stem for e in entries}
+    entries = inventory(folder, inspect, json_paths(folder))
+    times = [Path(e["file"]).stem.removeprefix("aws_all_") for e in entries]
+    present = set(times)
+    issues = []
+    if len(times) != len(present):
+        issues.append("동일 시각 파일 중복")
     missing = sorted(expected - present)
-    return publish(api.OUTPUT, api.WEATHER, entries, ["기상 시각 누락"] if missing else [],
+    if missing:
+        issues.append("기상 시각 누락")
+    return publish(folder, api.WEATHER, entries, issues,
                    start_kst=api.START.isoformat(), end_kst=api.END.isoformat(),
                    expected_hours=len(expected), missing_hours_kst=missing)
 
 
-def damage(api, endpoint, *, private_folder=None):
-    folder = Path(private_folder).expanduser() if private_folder is not None else api.OUTPUT
+def damage(api, endpoint, folder):
     source_id = endpoint.rsplit("/", 1)[-1]
     if not re.fullmatch(r"DSSP-IF-\d+", source_id):
         raise ValueError("재난안전데이터 API ID를 확인하세요.")
@@ -76,7 +101,7 @@ def damage(api, endpoint, *, private_folder=None):
 
     def inspect(path, raw):
         match = pattern.fullmatch(path.name)
-        if not match and private_folder is not None:
+        if not match:
             match = re.fullmatch(r"page_(\d+)\.json", path.name)
         if not match or int(match[1]) < 1:
             raise ValueError("API ID 또는 페이지 파일명 불일치")
@@ -89,12 +114,12 @@ def damage(api, endpoint, *, private_folder=None):
         seen[digest] = page
         return record
 
-    paths = list(folder.glob("*.json"))
-    if private_folder is not None:
-        paths.extend((folder / "raw").glob("*.json"))
-        if not any(p.name != "manifest.json" for p in paths):
-            print(f"사유시설 원본 JSON을 찾지 못했습니다: {folder} 및 {folder / 'raw'}")
-            return 1
+    paths = json_paths(folder)
+    merged = folder / "public_all.jsonl"
+    if merged.is_file():
+        if paths:
+            raise SystemExit("페이지 JSON과 합본 JSONL이 함께 있습니다. 검사할 원본 형식을 분리하세요.")
+        return merged_damage(folder, source_id, merged)
     entries = inventory(folder, inspect, paths)
     pages = {e["page"]: e for e in entries if "page" in e}
     first = pages.get(1)
@@ -119,3 +144,33 @@ def damage(api, endpoint, *, private_folder=None):
                     e["error"] = "전체 건수, 페이지 범위 또는 페이지 행 수 불일치"
     return publish(folder, source_id, entries, issues, expected_rows=total,
                    expected_pages=count, missing_or_unreadable_pages=missing)
+
+
+def merged_damage(folder, source_id, path):
+    digest = hashlib.sha256()
+    seen = set()
+    invalid = []
+    duplicate_rows = rows = size = 0
+    with path.open("rb") as stream:
+        for line_no, line in enumerate(stream, 1):
+            digest.update(line)
+            size += len(line)
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError()
+            except (ValueError, UnicodeError):
+                invalid.append(line_no)
+                continue
+            rows += 1
+            canonical = json.dumps(row, sort_keys=True, separators=(",", ":")).encode()
+            signature = hashlib.sha256(canonical).digest()
+            duplicate_rows += int(signature in seen)
+            seen.add(signature)
+    entry = dict(file=path.name, bytes=size, sha256=digest.hexdigest(), rows=rows,
+                 invalid_lines=invalid, duplicate_rows=duplicate_rows)
+    issues = []
+    if not rows or invalid or duplicate_rows:
+        issues.append("빈 합본 또는 손상·중복 행 발견")
+    return publish(folder, source_id, [entry], issues, validation_scope="local_jsonl_only",
+                   api_page_coverage_verified=False)
