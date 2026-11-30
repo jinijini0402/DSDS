@@ -8,12 +8,12 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
-def inventory(folder, inspect):
+def inventory(folder, inspect, paths=None):
     entries = []
-    for path in sorted(folder.glob("*.json")):
+    for path in sorted(folder.glob("*.json") if paths is None else paths):
         if path.name == "manifest.json":
             continue
-        entry = {"file": path.name}
+        entry = {"file": path.relative_to(folder).as_posix()}
         try:
             raw = path.read_bytes()
             entry.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
@@ -66,7 +66,8 @@ def weather(api):
                    expected_hours=len(expected), missing_hours_kst=missing)
 
 
-def damage(api, endpoint):
+def damage(api, endpoint, *, private_folder=None):
+    folder = Path(private_folder).expanduser() if private_folder is not None else api.OUTPUT
     source_id = endpoint.rsplit("/", 1)[-1]
     if not re.fullmatch(r"DSSP-IF-\d+", source_id):
         raise ValueError("재난안전데이터 API ID를 확인하세요.")
@@ -75,6 +76,8 @@ def damage(api, endpoint):
 
     def inspect(path, raw):
         match = pattern.fullmatch(path.name)
+        if not match and private_folder is not None:
+            match = re.fullmatch(r"page_(\d+)\.json", path.name)
         if not match or int(match[1]) < 1:
             raise ValueError("API ID 또는 페이지 파일명 불일치")
         page = int(match[1])
@@ -86,10 +89,18 @@ def damage(api, endpoint):
         seen[digest] = page
         return record
 
-    entries = inventory(api.OUTPUT, inspect)
+    paths = list(folder.glob("*.json"))
+    if private_folder is not None:
+        paths.extend((folder / "raw").glob("*.json"))
+        if not any(p.name != "manifest.json" for p in paths):
+            print(f"사유시설 원본 JSON을 찾지 못했습니다: {folder} 및 {folder / 'raw'}")
+            return 1
+    entries = inventory(folder, inspect, paths)
     pages = {e["page"]: e for e in entries if "page" in e}
     first = pages.get(1)
     issues = []
+    if len(pages) != sum("page" in e for e in entries):
+        issues.append("같은 페이지 번호의 파일이 여러 개 있습니다.")
     missing = count = total = None
     if first is None:
         issues.append("첫 페이지의 전체 건수 확인 불가")
@@ -106,5 +117,5 @@ def damage(api, endpoint):
                 expected_rows = min(width, total - (page - 1) * width)
                 if page > count or e["reported_total"] != total or e["rows"] != expected_rows:
                     e["error"] = "전체 건수, 페이지 범위 또는 페이지 행 수 불일치"
-    return publish(api.OUTPUT, source_id, entries, issues, expected_rows=total,
+    return publish(folder, source_id, entries, issues, expected_rows=total,
                    expected_pages=count, missing_or_unreadable_pages=missing)
